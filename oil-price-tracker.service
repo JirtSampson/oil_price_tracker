@@ -1,0 +1,13 @@
+[Unit]
+Description=Oil Price Tracker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/chris/Code/oil_price
+ExecStart=/home/chris/Code/oil_price/run.sh --email
+User=chris
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+# Environment variables (contains credentials)
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+*.egg-info/
+
+# Database
+*.db
+
+# Debug files
+*_screenshot.png
+test_chart.png
+
+# IDE
+.vscode/
+.idea/
