@@ -40,7 +40,7 @@ FUEL_USERNAME=your_email@example.com
 FUEL_PASSWORD=your_password
 
 # Fuel company slug (the part after myfuelaccount.com/)
-FUEL_COMPANY=packardfuels
+FUEL_COMPANY=stricklandpropane
 
 # Email configuration (for daily reports)
 SMTP_HOST=smtp.yourserver.com
@@ -82,20 +82,31 @@ MIN_DECLINING_DAYS=3
 
 ### Using systemd (Linux)
 
+The unit files are installed as user-level services (avoids SELinux issues with home directory scripts):
+
 ```bash
+# Create user systemd directory if needed
+mkdir -p ~/.config/systemd/user
+
 # Copy service files
-sudo cp oil-price-tracker.service oil-price-tracker.timer /etc/systemd/system/
+cp oil-price-tracker.service oil-price-tracker.timer ~/.config/systemd/user/
 
 # Reload systemd and enable timer
-sudo systemctl daemon-reload
-sudo systemctl enable --now oil-price-tracker.timer
+systemctl --user daemon-reload
+systemctl --user enable --now oil-price-tracker.timer
 
 # Check status
-systemctl status oil-price-tracker.timer
-systemctl list-timers | grep oil
+systemctl --user status oil-price-tracker.timer
+systemctl --user list-timers | grep oil
 ```
 
 The timer runs daily at 8:00 AM with a random delay of up to 30 minutes.
+
+To view logs:
+
+```bash
+journalctl --user -u oil-price-tracker.service
+```
 
 ### Using cron
 
@@ -104,7 +115,7 @@ The timer runs daily at 8:00 AM with a random delay of up to 30 minutes.
 crontab -e
 
 # Add line to run daily at 8am
-0 8 * * * /home/chris/Code/oil_price/run.sh --email >> /home/chris/Code/oil_price/cron.log 2>&1
+0 8 * * * /path/to/oil_price/run.sh --email >> /path/to/oil_price/cron.log 2>&1
 ```
 
 ## Buy Recommendation Logic
