@@ -44,6 +44,7 @@ class FuelAccount:
     base_url: str        # login URL for this account's provider
     username: str
     password: str
+    account_id: str = ''  # optional: disambiguates logins tied to multiple accounts
 
 
 def load_fuel_accounts() -> list[FuelAccount]:
@@ -56,12 +57,15 @@ def load_fuel_accounts() -> list[FuelAccount]:
     To track multiple accounts (e.g. oil and propane, possibly from different
     providers), set FUEL_ACCOUNTS to a comma-separated list of short keys and
     configure each one with:
-        <KEY>_COMPANY   - account slug (used to build the default base URL)
-        <KEY>_BASE_URL  - full login URL (overrides the default; required if
-                          the provider isn't on myfuelaccount.com)
+        <KEY>_COMPANY    - account slug (used to build the default base URL)
+        <KEY>_BASE_URL   - full login URL (overrides the default; required if
+                           the provider isn't on myfuelaccount.com)
         <KEY>_USERNAME
         <KEY>_PASSWORD
-        <KEY>_LABEL     - optional display name (defaults to the key, titled)
+        <KEY>_LABEL      - optional display name (defaults to the key, titled)
+        <KEY>_ACCOUNT_ID - optional account number; required only if this
+                           login is tied to more than one account and the
+                           site prompts you to pick one after logging in
     """
     keys_raw = os.environ.get('FUEL_ACCOUNTS', '').strip()
     keys = [k.strip() for k in keys_raw.split(',') if k.strip()] or ['oil']
@@ -88,6 +92,7 @@ def load_fuel_accounts() -> list[FuelAccount]:
             password = os.environ.get('FUEL_PASSWORD', '')
 
         label = os.environ.get(f'{prefix}_LABEL', key.title())
+        account_id = os.environ.get(f'{prefix}_ACCOUNT_ID', '')
 
         accounts.append(FuelAccount(
             key=key,
@@ -96,6 +101,7 @@ def load_fuel_accounts() -> list[FuelAccount]:
             base_url=base_url,
             username=username,
             password=password,
+            account_id=account_id,
         ))
     return accounts
 
@@ -518,6 +524,25 @@ def scrape_price(account: FuelAccount, headless: bool = True) -> float | None:
             # Wait for navigation after login
             page.wait_for_load_state('networkidle')
             logger.info(f"Logged in, current URL: {page.url}")
+
+            # Some providers link one login to multiple accounts and prompt
+            # for a selection before showing anything else.
+            if 'selectaccount' in page.url.lower() or page.get_by_text(
+                    re.compile('associated with more than one account', re.IGNORECASE)).count() > 0:
+                if not account.account_id:
+                    logger.error(
+                        f"[{account.key}] This login is tied to multiple accounts - "
+                        f"set {account.key.upper()}_ACCOUNT_ID to the one to track"
+                    )
+                    screenshot_path = Path(__file__).parent / f'error_screenshot_{account.key}.png'
+                    page.screenshot(path=str(screenshot_path))
+                    logger.info(f"Saved screenshot of account selection page to {screenshot_path}")
+                    return None
+
+                logger.info(f"Multiple accounts found, selecting account {account.account_id}")
+                page.click(f'tr:has-text("{account.account_id}"), a:has-text("{account.account_id}")')
+                page.wait_for_load_state('networkidle')
+                logger.info(f"Selected account, current URL: {page.url}")
 
             # Click on "Order Fuel" link/button
             logger.info("Looking for Order Fuel button")

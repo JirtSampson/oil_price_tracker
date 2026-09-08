@@ -73,6 +73,7 @@ Each account key supports:
 | `<KEY>_USERNAME`  | Login username/email for this account                                                      |
 | `<KEY>_PASSWORD`  | Login password for this account                                                            |
 | `<KEY>_LABEL`     | Display name used in emails/reports (defaults to the key, title-cased)                     |
+| `<KEY>_ACCOUNT_ID`| Optional; set if this login is tied to multiple accounts and the site prompts you to pick one after logging in |
 
 Each account's prices are stored and reported separately (by account slug), and each gets its own email report.
 
