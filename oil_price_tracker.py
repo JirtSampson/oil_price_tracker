@@ -285,6 +285,26 @@ def analyze_trend(daily_prices: list) -> dict:
     }
 
 
+def _chart_axis_span_days(data_span_days: int) -> int:
+    """Round a data span up to the nearest 30 days, capped at CHART_MAX_HISTORY_DAYS,
+    so a chart's x-axis grows roughly a month at a time instead of always showing a
+    fixed multi-year window with mostly empty space."""
+    return min(CHART_MAX_HISTORY_DAYS, 30 * max(1, -(-data_span_days // 30)))
+
+
+def _format_date_axis(ax, axis_span_days: int) -> None:
+    """Pick date-tick formatting/spacing based on how wide a window is shown."""
+    if axis_span_days > 400:
+        ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %Y'))
+        ax.xaxis.set_major_locator(mdates.MonthLocator(interval=max(1, axis_span_days // 365 * 3)))
+    elif axis_span_days > 90:
+        ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %d'))
+        ax.xaxis.set_major_locator(mdates.WeekdayLocator(interval=max(1, axis_span_days // 70)))
+    else:
+        ax.xaxis.set_major_formatter(mdates.DateFormatter('%m/%d'))
+        ax.xaxis.set_major_locator(mdates.DayLocator(interval=max(1, axis_span_days // 10)))
+
+
 def generate_chart(daily_prices: list, label: str, analysis: dict) -> bytes:
     """Generate a price history chart and return as PNG bytes.
 
@@ -302,12 +322,9 @@ def generate_chart(daily_prices: list, label: str, analysis: dict) -> bytes:
     dates = [datetime.strptime(d[0], '%Y-%m-%d') for d in daily_prices]
     prices = [d[1] for d in daily_prices]
 
-    # Scale the x-axis to the data we actually have: round the available
-    # span up to the nearest 30 days, capped at CHART_MAX_HISTORY_DAYS, so
-    # the chart grows roughly a month at a time instead of always showing a
-    # fixed multi-year window with mostly empty space.
+    # Scale the x-axis to the data we actually have.
     data_span_days = (dates[-1] - dates[0]).days
-    axis_span_days = min(CHART_MAX_HISTORY_DAYS, 30 * max(1, -(-data_span_days // 30)))
+    axis_span_days = _chart_axis_span_days(data_span_days)
     axis_start = dates[-1] - timedelta(days=axis_span_days)
 
     # Stats for the displayed window
@@ -337,17 +354,7 @@ def generate_chart(daily_prices: list, label: str, analysis: dict) -> bytes:
     ax.set_xlabel('Date')
     ax.set_ylabel('Price per Gallon ($)')
     ax.set_title(f'{label} Price - Last {axis_span_days} Days')
-
-    # Use coarser date ticks once the window spans many months
-    if axis_span_days > 400:
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %Y'))
-        ax.xaxis.set_major_locator(mdates.MonthLocator(interval=max(1, axis_span_days // 365 * 3)))
-    elif axis_span_days > 90:
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %d'))
-        ax.xaxis.set_major_locator(mdates.WeekdayLocator(interval=max(1, axis_span_days // 70)))
-    else:
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%m/%d'))
-        ax.xaxis.set_major_locator(mdates.DayLocator(interval=max(1, axis_span_days // 10)))
+    _format_date_axis(ax, axis_span_days)
     plt.xticks(rotation=45)
     ax.legend(loc='upper right')
     ax.grid(True, alpha=0.3)
@@ -361,6 +368,68 @@ def generate_chart(daily_prices: list, label: str, analysis: dict) -> bytes:
     plt.tight_layout()
 
     # Save to bytes
+    buf = BytesIO()
+    plt.savefig(buf, format='png', dpi=100)
+    buf.seek(0)
+    plt.close(fig)
+
+    return buf.getvalue()
+
+
+def generate_combined_chart(reports: list[dict]) -> bytes:
+    """Generate one chart plotting every account's price history together.
+
+    `reports` is a list of dicts with 'label', 'chart_prices' (daily prices,
+    possibly spanning up to CHART_MAX_HISTORY_DAYS), and 'analysis' (used
+    only for the buy-recommendation flag). Each account gets its own
+    colored line and current-price label; min/max/avg reference lines are
+    dropped here (unlike the single-account chart) to keep it readable with
+    several accounts on it. The x-axis scales to whichever account has the
+    most history, using the same "grow ~30 days at a time" rule.
+    """
+    series = [r for r in reports if r['chart_prices']]
+    if not series:
+        return None
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+
+    earliest_dates = []
+    latest_dates = []
+    for r in series:
+        dates = [datetime.strptime(d[0], '%Y-%m-%d') for d in r['chart_prices']]
+        prices = [d[1] for d in r['chart_prices']]
+
+        line, = ax.plot(dates, prices, linewidth=2, marker='o', markersize=3, label=r['label'])
+        color = line.get_color()
+        ax.scatter([dates[-1]], [prices[-1]], color=color, s=80, zorder=5, edgecolor='black', linewidth=0.5)
+        ax.annotate(f"${prices[-1]:.3f}", (dates[-1], prices[-1]),
+                    textcoords="offset points", xytext=(8, 6), fontsize=9, fontweight='bold', color=color)
+
+        earliest_dates.append(dates[0])
+        latest_dates.append(dates[-1])
+
+    latest_date = max(latest_dates)
+    data_span_days = (latest_date - min(earliest_dates)).days
+    axis_span_days = _chart_axis_span_days(data_span_days)
+    ax.set_xlim(latest_date - timedelta(days=axis_span_days), latest_date)
+
+    ax.set_xlabel('Date')
+    ax.set_ylabel('Price per Gallon ($)')
+    ax.set_title(f'Fuel Prices - Last {axis_span_days} Days')
+    _format_date_axis(ax, axis_span_days)
+    plt.xticks(rotation=45)
+    ax.legend(loc='upper right')
+    ax.grid(True, alpha=0.3)
+
+    # Add a buy recommendation banner naming whichever account(s) triggered it
+    buy_labels = [r['label'] for r in series if r['analysis']['buy_recommended']]
+    if buy_labels:
+        ax.text(0.5, 0.98, f"★ BUY RECOMMENDED: {', '.join(buy_labels)} ★", transform=ax.transAxes,
+                fontsize=13, fontweight='bold', color='green',
+                ha='center', va='top', bbox=dict(boxstyle='round', facecolor='lightyellow', alpha=0.8))
+
+    plt.tight_layout()
+
     buf = BytesIO()
     plt.savefig(buf, format='png', dpi=100)
     buf.seek(0)
@@ -414,57 +483,86 @@ def send_email(subject: str, html_body: str, chart_png: bytes = None) -> bool:
         return False
 
 
-def send_daily_report(account: FuelAccount, current_price: float) -> bool:
-    """Generate and send the daily price report email for one account."""
-    # Trend/buy-signal analysis and the "30-Day Statistics" block use a
-    # fixed recent window...
-    daily_prices = get_daily_prices(DB_PATH, account.company_slug, days=30)
-    analysis = analyze_trend(daily_prices)
+def _format_price_change(change: float) -> str:
+    if change > 0:
+        return f" (↑${change:.3f})"
+    elif change < 0:
+        return f" (↓${abs(change):.3f})"
+    return ""
 
-    # ...while the chart is given as much history as is available (up to
-    # CHART_MAX_HISTORY_DAYS) and scales its own x-axis accordingly.
-    chart_prices = get_daily_prices(DB_PATH, account.company_slug, days=CHART_MAX_HISTORY_DAYS)
-    chart_png = generate_chart(chart_prices, account.label, analysis)
+
+def send_daily_report(accounts_and_prices: list[tuple[FuelAccount, float]]) -> bool:
+    """Generate and send one email covering one or more accounts.
+
+    Each account gets its own section (current price, trend, 30-day stats),
+    and all accounts share a single embedded chart: with one account it's
+    the usual chart with min/max/avg reference lines; with more than one,
+    it's the combined multi-line chart instead so oil/propane/etc. show up
+    together rather than as separate emails.
+    """
+    reports = []
+    for account, current_price in accounts_and_prices:
+        # Trend/buy-signal analysis and the "30-Day Statistics" block use a
+        # fixed recent window...
+        daily_prices = get_daily_prices(DB_PATH, account.company_slug, days=30)
+        analysis = analyze_trend(daily_prices)
+
+        # ...while the chart is given as much history as is available (up
+        # to CHART_MAX_HISTORY_DAYS) and scales its own x-axis accordingly.
+        chart_prices = get_daily_prices(DB_PATH, account.company_slug, days=CHART_MAX_HISTORY_DAYS)
+
+        reports.append({
+            'account': account,
+            'label': account.label,
+            'current_price': current_price,
+            'analysis': analysis,
+            'chart_prices': chart_prices,
+        })
+
+    if not reports:
+        return False
+
+    if len(reports) == 1:
+        chart_png = generate_chart(reports[0]['chart_prices'], reports[0]['label'], reports[0]['analysis'])
+    else:
+        chart_png = generate_combined_chart(reports)
 
     # Build email subject
-    price_change_str = ""
-    if analysis.get('price_change') is not None:
-        change = analysis['price_change']
-        if change > 0:
-            price_change_str = f" (↑${change:.3f})"
-        elif change < 0:
-            price_change_str = f" (↓${abs(change):.3f})"
+    if len(reports) == 1:
+        r = reports[0]
+        change_str = _format_price_change(r['analysis'].get('price_change') or 0)
+        subject = f"{r['label']} Price: ${r['current_price']:.3f}/gal{change_str}"
+    else:
+        bits = [
+            f"{r['label']} ${r['current_price']:.3f}{_format_price_change(r['analysis'].get('price_change') or 0)}"
+            for r in reports
+        ]
+        subject = "Fuel Prices: " + " | ".join(bits)
 
-    subject = f"{account.label} Price: ${current_price:.3f}/gal{price_change_str}"
-    if analysis['buy_recommended']:
+    if any(r['analysis']['buy_recommended'] for r in reports):
         subject = f"🔔 BUY RECOMMENDED - {subject}"
 
-    # Build email body
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <h2 style="color: #333;">Daily {account.label} Price Report</h2>
-
+    # Build one report section per account
+    account_sections = []
+    for r in reports:
+        analysis = r['analysis']
+        account_sections.append(f"""
         <div style="background: #f5f5f5; padding: 15px; border-radius: 8px; margin-bottom: 20px;">
-            <h3 style="margin: 0 0 10px 0;">Today's Price: <span style="color: #0066cc;">${current_price:.4f}/gallon</span></h3>
+            <h3 style="margin: 0 0 10px 0;">{r['label']}: <span style="color: #0066cc;">${r['current_price']:.4f}/gallon</span></h3>
             {"<p style='color: green; font-weight: bold; font-size: 18px;'>★ BUY RECOMMENDED ★</p>" if analysis['buy_recommended'] else ""}
             <p><strong>Trend:</strong> {analysis['trend'].title()}</p>
             <p><strong>Analysis:</strong> {analysis['reason']}</p>
-        </div>
-
-        <div style="margin-bottom: 20px;">
-            <h3>30-Day Statistics</h3>
-            <table style="width: 100%; border-collapse: collapse;">
+            <table style="width: 100%; border-collapse: collapse; margin-top: 10px;">
                 <tr style="background: #eee;">
-                    <td style="padding: 8px; border: 1px solid #ddd;">Minimum</td>
+                    <td style="padding: 8px; border: 1px solid #ddd;">30-Day Min</td>
                     <td style="padding: 8px; border: 1px solid #ddd;"><strong>${analysis['min_price']:.4f}</strong></td>
                 </tr>
                 <tr>
-                    <td style="padding: 8px; border: 1px solid #ddd;">Maximum</td>
+                    <td style="padding: 8px; border: 1px solid #ddd;">30-Day Max</td>
                     <td style="padding: 8px; border: 1px solid #ddd;"><strong>${analysis['max_price']:.4f}</strong></td>
                 </tr>
                 <tr style="background: #eee;">
-                    <td style="padding: 8px; border: 1px solid #ddd;">Average</td>
+                    <td style="padding: 8px; border: 1px solid #ddd;">30-Day Avg</td>
                     <td style="padding: 8px; border: 1px solid #ddd;"><strong>${analysis['avg_price']:.4f}</strong></td>
                 </tr>
                 <tr>
@@ -473,8 +571,18 @@ def send_daily_report(account: FuelAccount, current_price: float) -> bool:
                 </tr>
             </table>
         </div>
+        """)
 
-        {"<img src='cid:price_chart' style='width: 100%; max-width: 600px;' alt='30-day price chart'>" if chart_png else "<p><em>Chart not available</em></p>"}
+    title = "Daily Fuel Price Report" if len(reports) > 1 else f"Daily {reports[0]['label']} Price Report"
+
+    html_body = f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        <h2 style="color: #333;">{title}</h2>
+
+        {''.join(account_sections)}
+
+        {"<img src='cid:price_chart' style='width: 100%; max-width: 600px;' alt='price chart'>" if chart_png else "<p><em>Chart not available</em></p>"}
 
         <p style="color: #666; font-size: 12px; margin-top: 20px;">
             Generated by Fuel Price Tracker on {datetime.now().strftime('%Y-%m-%d %H:%M')}
@@ -681,38 +789,44 @@ def main():
 
     if args.email_only:
         any_failed = False
+        entries = []
         for account in accounts:
             history = get_price_history(DB_PATH, account.company_slug, limit=1)
             if history:
-                latest_price = history[0][2]
-                if send_daily_report(account, latest_price):
-                    print(f"[{account.label}] Email report sent successfully.")
-                else:
-                    print(f"[{account.label}] Failed to send email report.")
-                    any_failed = True
+                entries.append((account, history[0][2]))
             else:
                 print(f"[{account.label}] No price data available to send.")
                 any_failed = True
+
+        if entries:
+            if send_daily_report(entries):
+                print("Email report sent successfully.")
+            else:
+                print("Failed to send email report.")
+                any_failed = True
+
         if any_failed:
             exit(1)
         return
 
     # Scrape current price for each selected account
     any_failed = False
+    scraped = []
     for account in accounts:
         price = scrape_price(account, headless=not args.visible)
         if price:
             print(f"[{account.label}] Current price: ${price:.4f}/gallon")
-
-            # Send email if requested
-            if args.email:
-                if send_daily_report(account, price):
-                    print(f"[{account.label}] Email report sent successfully.")
-                else:
-                    print(f"[{account.label}] Warning: Failed to send email report.")
+            scraped.append((account, price))
         else:
             print(f"[{account.label}] Failed to retrieve price. Check logs for details.")
             any_failed = True
+
+    # Send one combined email covering everything that was scraped successfully
+    if args.email and scraped:
+        if send_daily_report(scraped):
+            print("Email report sent successfully.")
+        else:
+            print("Warning: Failed to send email report.")
 
     if any_failed:
         exit(1)
