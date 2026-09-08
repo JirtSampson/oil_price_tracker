@@ -14,6 +14,7 @@ venv/
 
 # Debug files
 *_screenshot.png
+*_screenshot_*.png
 test_chart.png
 
 # IDE

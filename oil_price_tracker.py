@@ -9,6 +9,7 @@ import sqlite3
 import logging
 import smtplib
 import ssl
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -29,12 +30,77 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Configuration from environment variables
-FUEL_COMPANY = os.environ.get('FUEL_COMPANY', 'packardfuels')
-BASE_URL = f"https://myfuelaccount.com/{FUEL_COMPANY}"
-USERNAME = os.environ.get('FUEL_USERNAME', '')
-PASSWORD = os.environ.get('FUEL_PASSWORD', '')
+# Default platform domain used when an account doesn't specify its own base URL.
+DEFAULT_PROVIDER_DOMAIN = 'https://myfuelaccount.com'
+
 DB_PATH = os.environ.get('FUEL_DB_PATH', Path(__file__).parent / 'oil_prices.db')
+
+
+@dataclass
+class FuelAccount:
+    key: str            # short id, e.g. "oil" or "propane"; used as the env var prefix
+    label: str           # display name, e.g. "Oil" or "Propane"
+    company_slug: str    # account identifier stored in the database
+    base_url: str        # login URL for this account's provider
+    username: str
+    password: str
+
+
+def load_fuel_accounts() -> list[FuelAccount]:
+    """Load the fuel accounts to track from environment variables.
+
+    A single legacy account (FUEL_COMPANY / FUEL_USERNAME / FUEL_PASSWORD, on
+    myfuelaccount.com) is supported for backward compatibility and is used
+    whenever FUEL_ACCOUNTS is unset.
+
+    To track multiple accounts (e.g. oil and propane, possibly from different
+    providers), set FUEL_ACCOUNTS to a comma-separated list of short keys and
+    configure each one with:
+        <KEY>_COMPANY   - account slug (used to build the default base URL)
+        <KEY>_BASE_URL  - full login URL (overrides the default; required if
+                          the provider isn't on myfuelaccount.com)
+        <KEY>_USERNAME
+        <KEY>_PASSWORD
+        <KEY>_LABEL     - optional display name (defaults to the key, titled)
+    """
+    keys_raw = os.environ.get('FUEL_ACCOUNTS', '').strip()
+    keys = [k.strip() for k in keys_raw.split(',') if k.strip()] or ['oil']
+
+    accounts = []
+    for key in keys:
+        prefix = key.upper()
+        is_legacy_default = key == 'oil'
+
+        company_slug = os.environ.get(f'{prefix}_COMPANY', '')
+        if not company_slug and is_legacy_default:
+            company_slug = os.environ.get('FUEL_COMPANY', 'packardfuels')
+
+        base_url = os.environ.get(f'{prefix}_BASE_URL', '')
+        if not base_url and company_slug:
+            base_url = f'{DEFAULT_PROVIDER_DOMAIN}/{company_slug}'
+
+        username = os.environ.get(f'{prefix}_USERNAME', '')
+        if not username and is_legacy_default:
+            username = os.environ.get('FUEL_USERNAME', '')
+
+        password = os.environ.get(f'{prefix}_PASSWORD', '')
+        if not password and is_legacy_default:
+            password = os.environ.get('FUEL_PASSWORD', '')
+
+        label = os.environ.get(f'{prefix}_LABEL', key.title())
+
+        accounts.append(FuelAccount(
+            key=key,
+            label=label,
+            company_slug=company_slug or key,
+            base_url=base_url,
+            username=username,
+            password=password,
+        ))
+    return accounts
+
+
+FUEL_ACCOUNTS = load_fuel_accounts()
 
 # Email configuration
 SMTP_HOST = os.environ.get('SMTP_HOST', '')
@@ -47,6 +113,13 @@ SMTP_USE_TLS = os.environ.get('SMTP_USE_TLS', 'true').lower() == 'true'
 
 # Buy recommendation settings
 MIN_DECLINING_DAYS = int(os.environ.get('MIN_DECLINING_DAYS', '3'))
+
+# Chart settings
+# How far back the chart is allowed to grow, in days, when enough history
+# exists (default: ~3 years). The chart's actual x-axis span grows toward
+# this cap gradually (in ~1-month steps) as history accumulates, rather than
+# always showing the full window.
+CHART_MAX_HISTORY_DAYS = int(os.environ.get('CHART_MAX_HISTORY_DAYS', str(365 * 3)))
 
 
 def init_database(db_path: str | Path) -> None:
@@ -206,36 +279,69 @@ def analyze_trend(daily_prices: list) -> dict:
     }
 
 
-def generate_chart(daily_prices: list, fuel_company: str, analysis: dict) -> bytes:
-    """Generate a 30-day price chart and return as PNG bytes."""
+def generate_chart(daily_prices: list, label: str, analysis: dict) -> bytes:
+    """Generate a price history chart and return as PNG bytes.
+
+    `daily_prices` may span up to CHART_MAX_HISTORY_DAYS (default ~3 years).
+    The displayed x-axis window scales to however much history actually
+    exists, growing in ~1-month steps rather than jumping straight to the
+    full multi-year span when only a little data is available. Reference
+    lines/stats reflect whatever window ends up displayed, not `analysis`
+    (which covers its own, shorter trend-detection window) - only the buy
+    recommendation flag is taken from `analysis`.
+    """
     if not daily_prices:
         return None
 
     dates = [datetime.strptime(d[0], '%Y-%m-%d') for d in daily_prices]
     prices = [d[1] for d in daily_prices]
 
+    # Scale the x-axis to the data we actually have: round the available
+    # span up to the nearest 30 days, capped at CHART_MAX_HISTORY_DAYS, so
+    # the chart grows roughly a month at a time instead of always showing a
+    # fixed multi-year window with mostly empty space.
+    data_span_days = (dates[-1] - dates[0]).days
+    axis_span_days = min(CHART_MAX_HISTORY_DAYS, 30 * max(1, -(-data_span_days // 30)))
+    axis_start = dates[-1] - timedelta(days=axis_span_days)
+
+    # Stats for the displayed window
+    window_prices = [p for d, p in zip(dates, prices) if d >= axis_start]
+    win_min = min(window_prices)
+    win_max = max(window_prices)
+    win_avg = sum(window_prices) / len(window_prices)
+
     fig, ax = plt.subplots(figsize=(10, 5))
 
     # Plot the price line
     ax.plot(dates, prices, 'b-', linewidth=2, marker='o', markersize=4)
 
-    # Add horizontal lines for min/max/avg
-    ax.axhline(y=analysis['min_price'], color='g', linestyle='--', alpha=0.7, label=f"Min: ${analysis['min_price']:.3f}")
-    ax.axhline(y=analysis['max_price'], color='r', linestyle='--', alpha=0.7, label=f"Max: ${analysis['max_price']:.3f}")
-    ax.axhline(y=analysis['avg_price'], color='orange', linestyle=':', alpha=0.7, label=f"Avg: ${analysis['avg_price']:.3f}")
+    # Add horizontal lines for min/max/avg (over the displayed window)
+    ax.axhline(y=win_min, color='g', linestyle='--', alpha=0.7, label=f"Min: ${win_min:.3f}")
+    ax.axhline(y=win_max, color='r', linestyle='--', alpha=0.7, label=f"Max: ${win_max:.3f}")
+    ax.axhline(y=win_avg, color='orange', linestyle=':', alpha=0.7, label=f"Avg: ${win_avg:.3f}")
 
     # Highlight today's price
-    if dates:
-        ax.scatter([dates[-1]], [prices[-1]], color='red', s=100, zorder=5)
-        ax.annotate(f"${prices[-1]:.3f}", (dates[-1], prices[-1]),
-                    textcoords="offset points", xytext=(10, 10), fontsize=10, fontweight='bold')
+    ax.scatter([dates[-1]], [prices[-1]], color='red', s=100, zorder=5)
+    ax.annotate(f"${prices[-1]:.3f}", (dates[-1], prices[-1]),
+                textcoords="offset points", xytext=(10, 10), fontsize=10, fontweight='bold')
+
+    ax.set_xlim(axis_start, dates[-1])
 
     # Formatting
     ax.set_xlabel('Date')
     ax.set_ylabel('Price per Gallon ($)')
-    ax.set_title(f'{fuel_company.title()} Oil Price - Last {len(daily_prices)} Days')
-    ax.xaxis.set_major_formatter(mdates.DateFormatter('%m/%d'))
-    ax.xaxis.set_major_locator(mdates.DayLocator(interval=max(1, len(dates) // 10)))
+    ax.set_title(f'{label} Price - Last {axis_span_days} Days')
+
+    # Use coarser date ticks once the window spans many months
+    if axis_span_days > 400:
+        ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %Y'))
+        ax.xaxis.set_major_locator(mdates.MonthLocator(interval=max(1, axis_span_days // 365 * 3)))
+    elif axis_span_days > 90:
+        ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %d'))
+        ax.xaxis.set_major_locator(mdates.WeekdayLocator(interval=max(1, axis_span_days // 70)))
+    else:
+        ax.xaxis.set_major_formatter(mdates.DateFormatter('%m/%d'))
+        ax.xaxis.set_major_locator(mdates.DayLocator(interval=max(1, axis_span_days // 10)))
     plt.xticks(rotation=45)
     ax.legend(loc='upper right')
     ax.grid(True, alpha=0.3)
@@ -302,14 +408,17 @@ def send_email(subject: str, html_body: str, chart_png: bytes = None) -> bool:
         return False
 
 
-def send_daily_report(current_price: float) -> bool:
-    """Generate and send the daily price report email."""
-    # Get price history for chart and analysis
-    daily_prices = get_daily_prices(DB_PATH, FUEL_COMPANY, days=30)
+def send_daily_report(account: FuelAccount, current_price: float) -> bool:
+    """Generate and send the daily price report email for one account."""
+    # Trend/buy-signal analysis and the "30-Day Statistics" block use a
+    # fixed recent window...
+    daily_prices = get_daily_prices(DB_PATH, account.company_slug, days=30)
     analysis = analyze_trend(daily_prices)
 
-    # Generate chart
-    chart_png = generate_chart(daily_prices, FUEL_COMPANY, analysis)
+    # ...while the chart is given as much history as is available (up to
+    # CHART_MAX_HISTORY_DAYS) and scales its own x-axis accordingly.
+    chart_prices = get_daily_prices(DB_PATH, account.company_slug, days=CHART_MAX_HISTORY_DAYS)
+    chart_png = generate_chart(chart_prices, account.label, analysis)
 
     # Build email subject
     price_change_str = ""
@@ -320,7 +429,7 @@ def send_daily_report(current_price: float) -> bool:
         elif change < 0:
             price_change_str = f" (↓${abs(change):.3f})"
 
-    subject = f"Oil Price: ${current_price:.3f}/gal{price_change_str}"
+    subject = f"{account.label} Price: ${current_price:.3f}/gal{price_change_str}"
     if analysis['buy_recommended']:
         subject = f"🔔 BUY RECOMMENDED - {subject}"
 
@@ -328,7 +437,7 @@ def send_daily_report(current_price: float) -> bool:
     html_body = f"""
     <html>
     <body style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <h2 style="color: #333;">Daily Oil Price Report - {FUEL_COMPANY.title()}</h2>
+        <h2 style="color: #333;">Daily {account.label} Price Report</h2>
 
         <div style="background: #f5f5f5; padding: 15px; border-radius: 8px; margin-bottom: 20px;">
             <h3 style="margin: 0 0 10px 0;">Today's Price: <span style="color: #0066cc;">${current_price:.4f}/gallon</span></h3>
@@ -362,7 +471,7 @@ def send_daily_report(current_price: float) -> bool:
         {"<img src='cid:price_chart' style='width: 100%; max-width: 600px;' alt='30-day price chart'>" if chart_png else "<p><em>Chart not available</em></p>"}
 
         <p style="color: #666; font-size: 12px; margin-top: 20px;">
-            Generated by Oil Price Tracker on {datetime.now().strftime('%Y-%m-%d %H:%M')}
+            Generated by Fuel Price Tracker on {datetime.now().strftime('%Y-%m-%d %H:%M')}
         </p>
     </body>
     </html>
@@ -371,17 +480,20 @@ def send_daily_report(current_price: float) -> bool:
     return send_email(subject, html_body, chart_png)
 
 
-def scrape_oil_price(headless: bool = True) -> float | None:
+def scrape_price(account: FuelAccount, headless: bool = True) -> float | None:
     """
-    Log into myfuelaccount.com and scrape the current oil price.
+    Log into an account's fuel provider and scrape the current price per gallon.
 
     Returns the price per gallon as a float, or None if scraping fails.
     """
-    if not USERNAME or not PASSWORD:
-        logger.error("FUEL_USERNAME and FUEL_PASSWORD environment variables must be set")
+    if not account.base_url:
+        logger.error(f"[{account.key}] No base URL configured (set {account.key.upper()}_BASE_URL or {account.key.upper()}_COMPANY)")
+        return None
+    if not account.username or not account.password:
+        logger.error(f"[{account.key}] {account.key.upper()}_USERNAME and {account.key.upper()}_PASSWORD (or the legacy FUEL_USERNAME/FUEL_PASSWORD for the oil account) must be set")
         return None
 
-    logger.info(f"Starting price scrape for {FUEL_COMPANY}")
+    logger.info(f"Starting price scrape for {account.label} ({account.company_slug})")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=headless)
@@ -390,13 +502,13 @@ def scrape_oil_price(headless: bool = True) -> float | None:
 
         try:
             # Navigate to login page
-            logger.info(f"Navigating to {BASE_URL}")
-            page.goto(BASE_URL, wait_until='networkidle')
+            logger.info(f"Navigating to {account.base_url}")
+            page.goto(account.base_url, wait_until='networkidle')
 
             # Fill in login credentials
             logger.info("Entering credentials")
-            page.fill('input[name="Email"], input[type="email"], #Email', USERNAME)
-            page.fill('input[name="Password"], input[type="password"], #Password', PASSWORD)
+            page.fill('input[name="Email"], input[type="email"], #Email', account.username)
+            page.fill('input[name="Password"], input[type="password"], #Password', account.password)
 
             # Submit login form - look specifically for the login button
             logger.info("Submitting login form")
@@ -455,13 +567,13 @@ def scrape_oil_price(headless: bool = True) -> float | None:
                     logger.info(f"Found price: ${price:.4f}/gallon")
 
                     # Save to database
-                    save_price(DB_PATH, FUEL_COMPANY, price, price_text)
+                    save_price(DB_PATH, account.company_slug, price, price_text)
 
                     return price
 
             logger.warning("Could not find price on page")
             # Save screenshot for debugging
-            screenshot_path = Path(__file__).parent / 'debug_screenshot.png'
+            screenshot_path = Path(__file__).parent / f'debug_screenshot_{account.key}.png'
             page.screenshot(path=str(screenshot_path))
             logger.info(f"Saved debug screenshot to {screenshot_path}")
 
@@ -469,7 +581,7 @@ def scrape_oil_price(headless: bool = True) -> float | None:
 
         except PlaywrightTimeout as e:
             logger.error(f"Timeout during scraping: {e}")
-            screenshot_path = Path(__file__).parent / 'error_screenshot.png'
+            screenshot_path = Path(__file__).parent / f'error_screenshot_{account.key}.png'
             page.screenshot(path=str(screenshot_path))
             return None
         except Exception as e:
@@ -483,7 +595,11 @@ def main():
     """Main entry point."""
     import argparse
 
-    parser = argparse.ArgumentParser(description='Oil Price Tracker')
+    account_keys = [a.key for a in FUEL_ACCOUNTS]
+
+    parser = argparse.ArgumentParser(description='Fuel Price Tracker')
+    parser.add_argument('--account', choices=account_keys,
+                         help=f'Only operate on this account (default: all configured accounts: {", ".join(account_keys)})')
     parser.add_argument('--visible', action='store_true', help='Run browser in visible mode (for debugging)')
     parser.add_argument('--history', action='store_true', help='Show price history')
     parser.add_argument('--limit', type=int, default=30, help='Number of history records to show')
@@ -492,73 +608,88 @@ def main():
     parser.add_argument('--analyze', action='store_true', help='Show trend analysis')
     args = parser.parse_args()
 
+    accounts = [a for a in FUEL_ACCOUNTS if not args.account or a.key == args.account]
+    multiple = len(accounts) > 1
+
     # Initialize database
     init_database(DB_PATH)
 
     if args.history:
-        # Show price history
-        history = get_price_history(DB_PATH, FUEL_COMPANY, args.limit)
-        if history:
-            print(f"\nPrice History for {FUEL_COMPANY}:")
-            print("-" * 50)
-            for timestamp, company, price in history:
-                dt = datetime.fromisoformat(timestamp)
-                print(f"{dt.strftime('%Y-%m-%d %H:%M')} | ${price:.4f}/gal")
-        else:
-            print("No price history found.")
+        for account in accounts:
+            history = get_price_history(DB_PATH, account.company_slug, args.limit)
+            if multiple:
+                print(f"\n=== {account.label} ===")
+            if history:
+                print(f"\nPrice History for {account.label} ({account.company_slug}):")
+                print("-" * 50)
+                for timestamp, company, price in history:
+                    dt = datetime.fromisoformat(timestamp)
+                    print(f"{dt.strftime('%Y-%m-%d %H:%M')} | ${price:.4f}/gal")
+            else:
+                print("No price history found.")
         return
 
     if args.analyze:
-        # Show trend analysis
-        daily_prices = get_daily_prices(DB_PATH, FUEL_COMPANY, days=30)
-        if daily_prices:
-            analysis = analyze_trend(daily_prices)
-            print(f"\nTrend Analysis for {FUEL_COMPANY}:")
-            print("-" * 50)
-            print(f"Current Price:    ${analysis['today_price']:.4f}/gal")
-            print(f"Yesterday:        ${analysis['yesterday_price']:.4f}/gal")
-            print(f"Change:           ${analysis['price_change']:+.4f}")
-            print(f"Trend:            {analysis['trend'].title()}")
-            print(f"Declining Days:   {analysis['declining_days']}")
-            print(f"30-Day Min:       ${analysis['min_price']:.4f}")
-            print(f"30-Day Max:       ${analysis['max_price']:.4f}")
-            print(f"30-Day Avg:       ${analysis['avg_price']:.4f}")
-            print("-" * 50)
-            if analysis['buy_recommended']:
-                print("★ BUY RECOMMENDED ★")
-            print(f"Analysis: {analysis['reason']}")
-        else:
-            print("No price history found for analysis.")
+        for account in accounts:
+            daily_prices = get_daily_prices(DB_PATH, account.company_slug, days=30)
+            if multiple:
+                print(f"\n=== {account.label} ===")
+            if daily_prices:
+                analysis = analyze_trend(daily_prices)
+                print(f"\nTrend Analysis for {account.label} ({account.company_slug}):")
+                print("-" * 50)
+                print(f"Current Price:    ${analysis['today_price']:.4f}/gal")
+                print(f"Yesterday:        ${analysis['yesterday_price']:.4f}/gal")
+                print(f"Change:           ${analysis['price_change']:+.4f}")
+                print(f"Trend:            {analysis['trend'].title()}")
+                print(f"Declining Days:   {analysis['declining_days']}")
+                print(f"30-Day Min:       ${analysis['min_price']:.4f}")
+                print(f"30-Day Max:       ${analysis['max_price']:.4f}")
+                print(f"30-Day Avg:       ${analysis['avg_price']:.4f}")
+                print("-" * 50)
+                if analysis['buy_recommended']:
+                    print("★ BUY RECOMMENDED ★")
+                print(f"Analysis: {analysis['reason']}")
+            else:
+                print("No price history found for analysis.")
         return
 
     if args.email_only:
-        # Send email without scraping
-        history = get_price_history(DB_PATH, FUEL_COMPANY, limit=1)
-        if history:
-            latest_price = history[0][2]
-            if send_daily_report(latest_price):
-                print("Email report sent successfully.")
+        any_failed = False
+        for account in accounts:
+            history = get_price_history(DB_PATH, account.company_slug, limit=1)
+            if history:
+                latest_price = history[0][2]
+                if send_daily_report(account, latest_price):
+                    print(f"[{account.label}] Email report sent successfully.")
+                else:
+                    print(f"[{account.label}] Failed to send email report.")
+                    any_failed = True
             else:
-                print("Failed to send email report.")
-                exit(1)
-        else:
-            print("No price data available to send.")
+                print(f"[{account.label}] No price data available to send.")
+                any_failed = True
+        if any_failed:
             exit(1)
         return
 
-    # Scrape current price
-    price = scrape_oil_price(headless=not args.visible)
-    if price:
-        print(f"Current oil price: ${price:.4f}/gallon")
+    # Scrape current price for each selected account
+    any_failed = False
+    for account in accounts:
+        price = scrape_price(account, headless=not args.visible)
+        if price:
+            print(f"[{account.label}] Current price: ${price:.4f}/gallon")
 
-        # Send email if requested
-        if args.email:
-            if send_daily_report(price):
-                print("Email report sent successfully.")
-            else:
-                print("Warning: Failed to send email report.")
-    else:
-        print("Failed to retrieve oil price. Check logs for details.")
+            # Send email if requested
+            if args.email:
+                if send_daily_report(account, price):
+                    print(f"[{account.label}] Email report sent successfully.")
+                else:
+                    print(f"[{account.label}] Warning: Failed to send email report.")
+        else:
+            print(f"[{account.label}] Failed to retrieve price. Check logs for details.")
+            any_failed = True
+
+    if any_failed:
         exit(1)
 
 

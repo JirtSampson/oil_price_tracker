@@ -1,11 +1,12 @@
-# Oil Price Tracker
+# Fuel Price Tracker
 
-A Python application that scrapes heating oil prices from myfuelaccount.com, tracks historical prices, and sends daily email reports with price charts and buy recommendations.
+A Python application that scrapes fuel prices (heating oil, propane, etc.), tracks historical prices, and sends daily email reports with price charts and buy recommendations. It supports tracking multiple accounts at once — for example an oil account and a propane account with different providers.
 
 ## Features
 
-- **Daily price scraping** from myfuelaccount.com (configurable for any fuel company using the platform)
-- **Price history tracking** in SQLite database
+- **Multi-account tracking** — track oil, propane, or any number of accounts, each with its own provider/base URL, login, and account slug
+- **Daily price scraping** from myfuelaccount.com or any similarly-structured provider site
+- **Price history tracking** in SQLite database, per account
 - **30-day price charts** embedded in email reports
 - **Buy recommendations** when price reversal is detected after a decline
 - **Trend analysis** with min/max/avg statistics
@@ -32,7 +33,11 @@ cp .env.example .env
 
 ## Configuration
 
-Edit `.env` with your settings:
+Edit `.env` with your settings.
+
+### Single account (backward compatible)
+
+If you only track one account, nothing changes — set these as before and it's treated as the "oil" account:
 
 ```bash
 # Fuel account credentials (from myfuelaccount.com)
@@ -41,8 +46,39 @@ FUEL_PASSWORD=your_password
 
 # Fuel company slug (the part after myfuelaccount.com/)
 FUEL_COMPANY=stricklandpropane
+```
 
-# Email configuration (for daily reports)
+### Multiple accounts (e.g. oil + propane)
+
+To track more than one account — even from different providers — list their keys in `FUEL_ACCOUNTS` and configure each with a `<KEY>_*` prefix:
+
+```bash
+FUEL_ACCOUNTS=oil,propane
+
+# oil falls back to the legacy FUEL_* variables above if OIL_* isn't set
+
+# propane sourced from a different provider (different domain entirely)
+PROPANE_BASE_URL=https://mypropaneprovider.com/some-account-slug
+PROPANE_USERNAME=your_propane_email@example.com
+PROPANE_PASSWORD=your_propane_password
+PROPANE_LABEL=Propane
+```
+
+Each account key supports:
+
+| Variable          | Purpose                                                                                   |
+|-------------------|--------------------------------------------------------------------------------------------|
+| `<KEY>_COMPANY`   | Account slug on myfuelaccount.com — builds the URL `https://myfuelaccount.com/<slug>`      |
+| `<KEY>_BASE_URL`  | Full login URL — set this when the provider isn't on myfuelaccount.com                     |
+| `<KEY>_USERNAME`  | Login username/email for this account                                                      |
+| `<KEY>_PASSWORD`  | Login password for this account                                                            |
+| `<KEY>_LABEL`     | Display name used in emails/reports (defaults to the key, title-cased)                     |
+
+Each account's prices are stored and reported separately (by account slug), and each gets its own email report.
+
+### Email configuration (for daily reports)
+
+```bash
 SMTP_HOST=smtp.yourserver.com
 SMTP_PORT=587
 SMTP_USERNAME=your_smtp_user
@@ -133,14 +169,23 @@ This pattern suggests a potential price bottom has been reached. When triggered:
 ## Email Report Contents
 
 - Current price with daily change indicator
-- 30-day statistics (min, max, average)
+- 30-day statistics (min, max, average) and buy-signal analysis
 - Trend direction (rising/falling/stable)
 - Number of consecutive declining days
 - Embedded price chart with:
   - Price line with data points
-  - Min/max/average reference lines
+  - Min/max/average reference lines (over whatever window is charted)
   - Current price highlighted
   - Buy recommendation banner (when applicable)
+
+### Chart history
+
+The chart shows as much history as is available, up to `CHART_MAX_HISTORY_DAYS`
+(default 1095 days / ~3 years). Its x-axis grows gradually — in roughly
+1-month steps — as more data accumulates, rather than jumping straight to a
+multi-year window that's mostly empty for a new account. Every price scraped
+is stored indefinitely regardless of this setting; it only limits how much
+of that history the chart displays.
 
 ## Project Structure
 
