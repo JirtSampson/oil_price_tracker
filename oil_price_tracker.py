@@ -683,7 +683,6 @@ def scrape_price(account: FuelAccount, headless: bool = True) -> float | None:
             # Strategy 2: Look for any element with price pattern near "Price per Gallon"
             if not price_text:
                 page_content = page.content()
-                import re
                 # Find price patterns like $3.45 or $3.459
                 price_pattern = r'\$(\d+\.\d{2,4})'
                 matches = re.findall(price_pattern, page_content)
@@ -693,7 +692,6 @@ def scrape_price(account: FuelAccount, headless: bool = True) -> float | None:
 
             if price_text:
                 # Extract numeric value from price text
-                import re
                 match = re.search(r'(\d+\.\d+)', price_text)
                 if match:
                     price = float(match.group(1))
